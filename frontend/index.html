@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FlowAgent - AI工作流平台</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>">
+    <link rel="stylesheet" href="/assets/style.css?v=3">
+</head>
+<body>
+    <div id="app">
+        <!-- 侧边栏 -->
+        <aside class="sidebar" :class="{collapsed: sidebarCollapsed}">
+            <div class="sidebar-header">
+                <h1 v-if="!sidebarCollapsed">⚡ FlowAgent</h1>
+                <h1 v-else>⚡</h1>
+                <button class="btn-icon" @click="sidebarCollapsed = !sidebarCollapsed">
+                    {{ sidebarCollapsed ? '→' : '←' }}
+                </button>
+            </div>
+            <div class="sidebar-content" v-if="!sidebarCollapsed">
+                <button class="btn-primary full-width" @click="createWorkflow">
+                    + 新建工作流
+                </button>
+                <div class="workflow-list">
+                    <div v-for="wf in workflows" :key="wf.id"
+                         class="workflow-item"
+                         :class="{active: currentWorkflow && currentWorkflow.id === wf.id}"
+                         @click="loadWorkflow(wf.id)">
+                        <div class="wf-name">{{ wf.name }}</div>
+                        <div class="wf-meta">
+                            {{ wf.node_count }} 个节点
+                            <span v-if="wf.schedule" class="badge">定时</span>
+                            <span v-if="wf.webhook_path" class="badge">Webhook</span>
+                        </div>
+                    </div>
+                    <div v-if="workflows.length === 0" class="empty-hint">
+                        还没有工作流，点击上方按钮创建
+                    </div>
+                </div>
+
+                <div class="sidebar-section">
+                    <h3>模板</h3>
+                    <div v-for="t in templates" :key="t.id"
+                         class="template-item" @click="useTemplate(t)">
+                        <div class="t-name">{{ t.name }}</div>
+                        <div class="t-desc">{{ t.description }}</div>
+                    </div>
+                </div>
+
+                <!-- 执行历史 -->
+                <div class="sidebar-section" v-if="currentWorkflow">
+                    <h3>执行历史</h3>
+                    <div v-for="ex in executions" :key="ex.id"
+                         class="exec-item" @click="loadExecution(ex.id)">
+                        <span class="exec-status" :class="'s-'+ex.status">{{ ex.status === 'completed' ? '✓' : ex.status === 'failed' ? '✗' : '…' }}</span>
+                        <span class="exec-trigger">{{ ex.trigger }}</span>
+                        <span class="exec-time">{{ formatTime(ex.created_at) }}</span>
+                        <span v-if="ex.duration" class="exec-dur">{{ ex.duration }}s</span>
+                    </div>
+                    <div v-if="executions.length === 0" class="empty-hint">暂无执行记录</div>
+                </div>
+
+                <div class="sidebar-bottom">
+                    <button class="btn-secondary full-width" @click="showSettings = true">
+                        ⚙ 全局设置
+                    </button>
+                </div>
+            </div>
+        </aside>
+
+        <!-- 主区域 -->
+        <main class="main-area">
+            <!-- 顶部工具栏 -->
+            <div class="toolbar" v-if="currentWorkflow">
+                <div class="toolbar-left">
+                    <input class="wf-title-input" v-model="currentWorkflow.name"
+                           @blur="saveWorkflow" placeholder="工作流名称">
+                    <span class="save-status" :class="saveStatus">{{ saveStatusText }}</span>
+                </div>
+                <div class="toolbar-right">
+                    <div class="schedule-dropdown" style="position:relative">
+                        <button class="btn-secondary"
+                                :class="{'btn-active': currentWorkflow && currentWorkflow.schedule}"
+                                @click="showScheduleDialog = !showScheduleDialog">
+                            {{ currentWorkflow && currentWorkflow.schedule ? '⏰ ' + currentWorkflow.schedule : '⏰ 定时' }}
+                        </button>
+                        <div v-if="showScheduleDialog" class="dropdown-panel">
+                            <div class="dropdown-title">定时调度 (Cron)</div>
+                            <input v-model="scheduleInput" placeholder="分 时 日 月 周" class="dropdown-input">
+                            <div class="cron-presets">
+                                <button @click="scheduleInput = '*/5 * * * *'">5分钟</button>
+                                <button @click="scheduleInput = '0 * * * *'">每小时</button>
+                                <button @click="scheduleInput = '0 8 * * *'">每天8点</button>
+                                <button @click="scheduleInput = '0 8 * * 1'">周一8点</button>
+                            </div>
+                            <div style="display:flex;gap:6px;margin-top:8px">
+                                <button class="dp-btn dp-clear" @click="scheduleInput = ''; saveSchedule()">清除</button>
+                                <button class="dp-btn dp-save" @click="saveSchedule()">保存</button>
+                            </div>
+                        </div>
+                    </div>
+                    <button class="btn-secondary" @click="showJsonImport = true">导入</button>
+                    <button class="btn-secondary" @click="exportWorkflow">导出</button>
+                    <button class="btn-run" @click="runWorkflow" :disabled="running">
+                        {{ running ? '执行中...' : '▶ 运行' }}
+                    </button>
+                </div>
+            </div>
+
+            <!-- 画布区域 -->
+            <div class="canvas-container" v-if="currentWorkflow"
+                 @drop="onDrop" @dragover.prevent>
+                <svg class="canvas-svg" ref="canvasSvg"
+                     @mousedown="onCanvasMouseDown" @mousemove="onCanvasMouseMove"
+                     @mouseup="onCanvasMouseUp" @wheel="onCanvasWheel">
+                    <g :transform="`translate(${pan.x},${pan.y}) scale(${zoom})`">
+                        <!-- 连线 -->
+                        <g v-for="edge in currentEdges" :key="edge.source+'-'+edge.target">
+                            <path :d="getEdgePath(edge)" class="edge-path"
+                                  :class="{'edge-true': edge.sourceHandle==='true', 'edge-false': edge.sourceHandle==='false'}"
+                                  @click="removeEdge(edge)"/>
+                        </g>
+                        <!-- 正在连线 -->
+                        <path v-if="connecting" :d="connectingPath" class="edge-path connecting"/>
+                        <!-- 节点 -->
+                        <foreignObject v-for="node in currentNodes" :key="node.id"
+                            :x="node.position.x" :y="node.position.y"
+                            :width="nodeWidth" :height="getNodeHeight(node)"
+                            class="node-fo">
+                            <div class="node" :class="['node-'+node.type, {'node-selected': selectedNode && selectedNode.id === node.id}]"
+                                 @mousedown.stop="onNodeMouseDown($event, node)"
+                                 @click.stop="selectNode(node)">
+                                <div class="node-header">
+                                    <span class="node-icon">{{ nodeIcon(node.type) }}</span>
+                                    <span class="node-label">{{ node.data.label || nodeLabel(node.type) }}</span>
+                                    <button class="node-delete" @click.stop="deleteNode(node.id)">×</button>
+                                </div>
+                                <div class="node-body">
+                                    <div class="node-type-badge">{{ nodeLabel(node.type) }}</div>
+                                </div>
+                                <!-- 输出连接点 -->
+                                <div class="port port-output"
+                                     v-if="node.type !== 'condition'"
+                                     @mousedown.stop="startConnect($event, node.id, 'default')"></div>
+                                <div class="port port-output port-true"
+                                     v-if="node.type === 'condition'"
+                                     @mousedown.stop="startConnect($event, node.id, 'true')">✓</div>
+                                <div class="port port-output port-false"
+                                     v-if="node.type === 'condition'"
+                                     @mousedown.stop="startConnect($event, node.id, 'false')">✗</div>
+                                <!-- 输入连接点 -->
+                                <div class="port port-input"
+                                     @mouseup.stop="endConnect(node.id)"></div>
+                                <!-- 执行状态 -->
+                                <div v-if="nodeExecStatus[node.id]" class="node-status"
+                                     :class="'status-' + nodeExecStatus[node.id].status">
+                                    {{ nodeExecStatus[node.id].status === 'completed' ? '✓' : nodeExecStatus[node.id].status === 'failed' ? '✗' : '⊘' }}
+                                    <span v-if="nodeExecStatus[node.id].duration">
+                                        {{ nodeExecStatus[node.id].duration }}s
+                                    </span>
+                                </div>
+                            </div>
+                        </foreignObject>
+                    </g>
+                </svg>
+
+                <!-- 节点面板 -->
+                <div class="node-palette">
+                    <div class="palette-title">节点</div>
+                    <div v-for="nt in nodeTypes" :key="nt.type"
+                         class="palette-item"
+                         draggable="true"
+                         @dragstart="onDragStart($event, nt.type)">
+                        <span class="node-icon">{{ nodeIcon(nt.type) }}</span>
+                        {{ nt.label }}
+                    </div>
+                </div>
+
+                <!-- 缩放控制 -->
+                <div class="zoom-controls">
+                    <button @click="zoom = Math.min(2, zoom + 0.1)">+</button>
+                    <span>{{ Math.round(zoom * 100) }}%</span>
+                    <button @click="zoom = Math.max(0.3, zoom - 0.1)">-</button>
+                    <button @click="zoom = 1; pan = {x: 0, y: 0}">重置</button>
+                </div>
+            </div>
+
+            <!-- 欢迎页 -->
+            <div class="welcome" v-else>
+                <div class="welcome-content">
+                    <h2>⚡ FlowAgent</h2>
+                    <p>轻量级 AI Agent 工作流平台</p>
+                    <p class="sub">拖拽节点，连接线条，构建你的AI自动化工作流</p>
+                    <button class="btn-primary large" @click="createWorkflow">创建第一个工作流</button>
+                    <div class="template-grid" v-if="templates.length">
+                        <h3>或者从模板开始</h3>
+                        <div v-for="t in templates" :key="t.id"
+                             class="template-card" @click="useTemplate(t)">
+                            <div class="tc-name">{{ t.name }}</div>
+                            <div class="tc-desc">{{ t.description }}</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <!-- 右侧配置面板 -->
+        <aside class="config-panel" v-if="selectedNode" :class="{open: selectedNode}">
+            <div class="config-header">
+                <h3>{{ selectedNode.data.label || nodeLabel(selectedNode.type) }}</h3>
+                <button class="btn-icon" @click="selectedNode = null">×</button>
+            </div>
+            <div class="config-body">
+                <div class="form-group">
+                    <label>节点名称</label>
+                    <input v-model="selectedNode.data.label" @input="onConfigChange" placeholder="节点名称">
+                </div>
+
+                <!-- LLM 节点配置 -->
+                <template v-if="selectedNode.type === 'llm'">
+                    <div class="form-group">
+                        <label>模型提供商</label>
+                        <select v-model="selectedNode.data.config.provider" @change="onConfigChange">
+                            <option value="deepseek">DeepSeek</option>
+                            <option value="qwen">通义千问</option>
+                            <option value="openai">OpenAI</option>
+                            <option value="custom">自定义</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>API Key</label>
+                        <input type="password" v-model="selectedNode.data.config.api_key"
+                               @input="onConfigChange" placeholder="sk-...">
+                    </div>
+                    <div class="form-group" v-if="selectedNode.data.config.provider === 'custom'">
+                        <label>Base URL</label>
+                        <input v-model="selectedNode.data.config.base_url"
+                               @input="onConfigChange" placeholder="https://api.example.com/v1">
+                    </div>
+                    <div class="form-group">
+                        <label>模型名称（可选覆盖）</label>
+                        <input v-model="selectedNode.data.config.model"
+                               @input="onConfigChange" placeholder="留空使用默认模型">
+                    </div>
+                    <div class="form-group">
+                        <label>系统提示词</label>
+                        <textarea v-model="selectedNode.data.config.system_prompt"
+                                  @input="onConfigChange" rows="3"
+                                  placeholder="你是一个有用的助手。"></textarea>
+                    </div>
+                    <div class="form-group">
+                        <label>用户提示词 <span class="hint">支持 {<!-- -->{node_id.output.xxx}} 变量</span></label>
+                        <textarea v-model="selectedNode.data.config.user_prompt"
+                                  @input="onConfigChange" rows="5"
+                                  placeholder="请分析以下内容：{{上游节点ID.output.data}}"></textarea>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group half">
+                            <label>Temperature</label>
+                            <input type="number" v-model.number="selectedNode.data.config.temperature"
+                                   @input="onConfigChange" min="0" max="2" step="0.1">
+                        </div>
+                        <div class="form-group half">
+                            <label>Max Tokens</label>
+                            <input type="number" v-model.number="selectedNode.data.config.max_tokens"
+                                   @input="onConfigChange" min="1" max="8000">
+                        </div>
+                    </div>
+                </template>
+
+                <!-- HTTP 节点配置 -->
+                <template v-if="selectedNode.type === 'http'">
+                    <div class="form-group">
+                        <label>请求方法</label>
+                        <select v-model="selectedNode.data.config.method" @change="onConfigChange">
+                            <option>GET</option>
+                            <option>POST</option>
+                            <option>PUT</option>
+                            <option>DELETE</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>URL <span class="hint">支持变量</span></label>
+                        <input v-model="selectedNode.data.config.url"
+                               @input="onConfigChange" placeholder="https://api.example.com/data">
+                    </div>
+                    <div class="form-group">
+                        <label>请求头 (JSON)</label>
+                        <textarea v-model="selectedNode.data.config._headers_str"
+                                  @input="onConfigChange" rows="3"
+                                  placeholder='{"Authorization": "Bearer xxx"}'></textarea>
+                    </div>
+                    <div class="form-group" v-if="['POST','PUT','PATCH'].includes(selectedNode.data.config.method)">
+                        <label>请求体 (JSON) <span class="hint">支持变量</span></label>
+                        <textarea v-model="selectedNode.data.config._body_str"
+                                  @input="onConfigChange" rows="4"
+                                  placeholder='{"key": "value"}'></textarea>
+                    </div>
+                    <div class="form-group">
+                        <label>超时 (秒)</label>
+                        <input type="number" v-model.number="selectedNode.data.config.timeout"
+                               @input="onConfigChange" min="1" max="120">
+                    </div>
+                </template>
+
+                <!-- 代码节点配置 -->
+                <template v-if="selectedNode.type === 'code'">
+                    <div class="form-group">
+                        <label>Python 代码</label>
+                        <div class="code-hints">
+                            <code>inputs</code> 访问上游数据 · 设置 <code>output</code> 变量返回结果
+                        </div>
+                        <textarea v-model="selectedNode.data.config.code"
+                                  @input="onConfigChange" rows="10"
+                                  class="code-editor"
+                                  placeholder="# 通过 inputs 获取上游数据&#10;data = inputs.get('上游节点ID', {}).get('output', {})&#10;&#10;# 处理逻辑&#10;result = str(data).upper()&#10;&#10;# 设置输出&#10;output = {'text': result}"></textarea>
+                    </div>
+                </template>
+
+                <!-- 条件节点配置 -->
+                <template v-if="selectedNode.type === 'condition'">
+                    <div class="form-group">
+                        <label>逻辑关系</label>
+                        <select v-model="selectedNode.data.config.logic" @change="onConfigChange">
+                            <option value="and">全部满足 (AND)</option>
+                            <option value="or">任一满足 (OR)</option>
+                        </select>
+                    </div>
+                    <div v-for="(cond, i) in (selectedNode.data.config.conditions || [])" :key="i"
+                         class="condition-row">
+                        <input v-model="cond.field" @input="onConfigChange"
+                               placeholder="{{node.output.xxx}}" class="cond-field">
+                        <select v-model="cond.operator" @change="onConfigChange" class="cond-op">
+                            <option value="eq">等于</option>
+                            <option value="neq">不等于</option>
+                            <option value="gt">大于</option>
+                            <option value="lt">小于</option>
+                            <option value="contains">包含</option>
+                            <option value="not_contains">不包含</option>
+                            <option value="is_empty">为空</option>
+                            <option value="is_not_empty">不为空</option>
+                        </select>
+                        <input v-model="cond.value" @input="onConfigChange"
+                               placeholder="比较值" class="cond-val">
+                        <button class="btn-icon small" @click="removeCondition(i)">×</button>
+                    </div>
+                    <button class="btn-secondary small" @click="addCondition">+ 添加条件</button>
+                </template>
+
+                <!-- 模板节点配置 -->
+                <template v-if="selectedNode.type === 'template'">
+                    <div class="form-group">
+                        <label>模板文本 <span class="hint">支持 {<!-- -->{var}} 变量</span></label>
+                        <textarea v-model="selectedNode.data.config.template"
+                                  @input="onConfigChange" rows="8"
+                                  placeholder="处理结果：{{上游节点.output.text}}"></textarea>
+                    </div>
+                </template>
+
+                <!-- 节点执行结果 -->
+                <div v-if="nodeExecStatus[selectedNode.id]" class="exec-result">
+                    <h4>执行结果</h4>
+                    <pre>{{ JSON.stringify(nodeExecStatus[selectedNode.id], null, 2) }}</pre>
+                </div>
+            </div>
+        </aside>
+
+        <!-- 执行结果面板 -->
+        <div class="result-panel" v-if="lastResult" :class="{open: showResult}">
+            <div class="result-header">
+                <h3>执行结果</h3>
+                <div>
+                    <span class="badge" :class="'badge-'+lastResult.status">{{ lastResult.status }}</span>
+                    <span v-if="lastResult.duration" class="result-duration">{{ lastResult.duration.toFixed(2) }}s</span>
+                    <button class="btn-icon" @click="showResult = false">×</button>
+                </div>
+            </div>
+            <div class="result-body">
+                <div v-if="lastResult.error" class="result-error">{{ lastResult.error }}</div>
+                <div v-if="lastResult.final_output" class="result-output">
+                    <h4>最终输出</h4>
+                    <pre>{{ typeof lastResult.final_output === 'string' ? lastResult.final_output : JSON.stringify(lastResult.final_output, null, 2) }}</pre>
+                </div>
+                <div v-if="lastResult.node_results" class="result-nodes">
+                    <h4>节点详情</h4>
+                    <div v-for="(nr, nid) in lastResult.node_results" :key="nid" class="result-node-item">
+                        <div class="rn-header">
+                            <span class="rn-id">{{ getNodeLabel(nid) }}</span>
+                            <span class="badge" :class="'badge-'+nr.status">{{ nr.status }}</span>
+                            <span v-if="nr.duration" class="rn-duration">{{ nr.duration }}s</span>
+                        </div>
+                        <pre v-if="nr.output" class="rn-output">{{ typeof nr.output === 'string' ? nr.output : JSON.stringify(nr.output, null, 2) }}</pre>
+                        <div v-if="nr.error" class="rn-error">{{ nr.error }}</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- JSON导入对话框 -->
+        <div class="modal-overlay" v-if="showJsonImport" @click.self="showJsonImport = false">
+            <div class="modal">
+                <h3>导入工作流JSON</h3>
+                <textarea v-model="importJson" rows="15" placeholder="粘贴工作流JSON..."></textarea>
+                <div class="modal-actions">
+                    <button class="btn-secondary" @click="showJsonImport = false">取消</button>
+                    <button class="btn-primary" @click="doImport">导入</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- 输入对话框 -->
+        <div class="modal-overlay" v-if="showInputDialog" @click.self="showInputDialog = false">
+            <div class="modal">
+                <h3>工作流输入</h3>
+                <p class="hint">可通过 {<!-- -->{input.xxx}} 在节点中引用</p>
+                <textarea v-model="inputJson" rows="8" class="code-editor"
+                          placeholder='{"text": "要处理的文本", "url": "..."}'></textarea>
+                <div class="modal-actions">
+                    <button class="btn-secondary" @click="showInputDialog = false">取消</button>
+                    <button class="btn-run" @click="doRun">执行</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- 全局设置弹窗 -->
+        <div v-if="showSettings" class="modal-overlay" style="z-index:110"
+             @click.self="showSettings = false">
+            <div class="modal">
+                <h3>全局设置</h3>
+                <p class="hint" style="margin-bottom:16px">API Key 在此统一配置，LLM节点会自动使用</p>
+                <div class="form-group">
+                    <label>DeepSeek API Key</label>
+                    <input type="password" v-model="globalSettings.apikey_deepseek" placeholder="sk-...">
+                </div>
+                <div class="form-group">
+                    <label>通义千问 API Key</label>
+                    <input type="password" v-model="globalSettings.apikey_qwen" placeholder="sk-...">
+                </div>
+                <div class="form-group">
+                    <label>OpenAI API Key</label>
+                    <input type="password" v-model="globalSettings.apikey_openai" placeholder="sk-...">
+                </div>
+                <div class="modal-actions">
+                    <button class="btn-secondary" @click="showSettings = false">取消</button>
+                    <button class="btn-primary" @click="saveSettings()">保存</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    </div>
+
+    <script src="/assets/vue.global.prod.js"></script>
+    <script src="/assets/app.js?v=6"></script>
+</body>
+</html>
